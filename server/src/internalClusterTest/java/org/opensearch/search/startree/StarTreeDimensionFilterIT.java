@@ -250,4 +250,26 @@ public class StarTreeDimensionFilterIT extends OpenSearchIntegTestCase {
         );
         assertEquals("a must_not sends the request to the regular path", before + 1, starTreeQueries());
     }
+
+    /** OR'd alternatives on a dimension, narrowed by a later clause, keep exactly the alternatives it allows. */
+    public void testAlternativesNarrowedByALaterClauseMatchTheRegularPath() throws Exception {
+        createStarTreeIndex();
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (int i = 0; i < 60; i++) {
+            bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", BOOL_TERMS[i % 3], "n", i % 4, "m1", 1));
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+
+        // "a", "b" or "c", narrowed to "a" or "b": dropping an alternative, ignoring the narrowing clause or adding it as
+        // another alternative counts 20 or 60 documents
+        long aOrB = IntStream.range(0, 60).filter(i -> i % 3 != 2).count();
+        QueryBuilder anyTerm = QueryBuilders.boolQuery()
+            .should(QueryBuilders.termQuery("d1", "a"))
+            .should(QueryBuilders.termQuery("d1", "b"))
+            .should(QueryBuilders.termQuery("d1", "c"));
+        QueryBuilder aOrBTerms = QueryBuilders.termsQuery("d1", "a", "b");
+        assertCount(QueryBuilders.boolQuery().filter(anyTerm).filter(aOrBTerms), aOrB);
+        assertCount(QueryBuilders.boolQuery().filter(aOrBTerms).filter(anyTerm), aOrB);
+    }
 }

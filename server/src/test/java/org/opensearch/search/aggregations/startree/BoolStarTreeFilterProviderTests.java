@@ -58,6 +58,8 @@ import java.util.Set;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import org.opensearch.index.query.QueryBuilder;
+import java.util.ArrayList;
 
 public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
     private SearchContext searchContext;
@@ -1367,6 +1369,35 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
         )) {
             StarTreeFilterProvider provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
             assertNull(boolQuery.toString(), provider.getFilter(searchContext, boolQuery, compositeFieldType));
+        }
+    }
+
+    /**
+     * OR'd alternatives on a dimension, narrowed by a clause on the same dimension, in either order, keep exactly the
+     * alternatives the clause allows: every alternative is intersected with the clause, none is dropped, and the clause is
+     * neither ignored nor added as another alternative.
+     */
+    public void testAlternativesOnADimensionSurviveALaterClause() throws IOException {
+        // A should of GET, POST or PUT, and a terms clause of GET or POST on the same dimension: GET and POST remain
+        QueryBuilder alternatives = new BoolQueryBuilder().should(new TermQueryBuilder(METHOD, "GET"))
+            .should(new TermQueryBuilder(METHOD, "POST"))
+            .should(new TermQueryBuilder(METHOD, "PUT"));
+        QueryBuilder narrowing = new TermsQueryBuilder(METHOD, "GET", "POST");
+        for (BoolQueryBuilder boolQuery : List.of(
+            new BoolQueryBuilder().filter(alternatives).filter(narrowing),
+            new BoolQueryBuilder().filter(narrowing).filter(alternatives)
+        )) {
+            StarTreeFilter filter = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery)
+                .getFilter(searchContext, boolQuery, compositeFieldType);
+
+            assertNotNull(boolQuery.toString(), filter);
+            assertEquals(Set.of(METHOD), filter.getDimensions());
+            List<String> values = new ArrayList<>();
+            for (DimensionFilter methodFilter : filter.getFiltersForDimension(METHOD)) {
+                ((ExactMatchDimFilter) methodFilter).getRawValues().forEach(value -> values.add(((BytesRef) value).utf8ToString()));
+            }
+            values.sort(null);
+            assertEquals(boolQuery.toString(), List.of("GET", "POST"), values);
         }
     }
 }

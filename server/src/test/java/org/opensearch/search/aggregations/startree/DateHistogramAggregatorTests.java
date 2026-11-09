@@ -91,6 +91,10 @@ import static org.opensearch.search.aggregations.AggregationBuilders.sum;
 import static org.opensearch.search.aggregations.AggregationBuilders.terms;
 import static org.opensearch.test.InternalAggregationTestCase.DEFAULT_MAX_BUCKETS;
 import static org.mockito.Mockito.when;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.opensearch.index.query.BoolQueryBuilder;
+import java.time.LocalDate;
 
 public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCase {
     private static final String TIMESTAMP_FIELD = "@timestamp";
@@ -803,4 +807,154 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
     }
 
     private static final long DAY_MILLIS = 24 * 60 * 60 * 1000L;
+
+    /**
+     * OR'd date windows that resolve on different calendar intervals, narrowed by a window that excludes the first of them,
+     * match what the default aggregation matches. Each intersection with the narrowing window resolves on the finer interval
+     * of its pair, and the star-tree reads every filter of a dimension on the first filter's interval, so the intersected
+     * filters must be brought to one interval: here the month window comes first, and the day window, read on month, would
+     * match none of its documents.
+     */
+    public void testOrdWindowsOfMixedIntervalsNarrowedByWindow() throws IOException {
+        assertOrdWindowsOfMixedIntervalsNarrowedByWindow(false);
+    }
+
+    /**
+     * As {@link #testOrdWindowsOfMixedIntervalsNarrowedByWindow}, with the narrowing window first.
+     */
+    public void testWindowNarrowingOrdWindowsOfMixedIntervals() throws IOException {
+        assertOrdWindowsOfMixedIntervalsNarrowedByWindow(true);
+    }
+
+    private void assertOrdWindowsOfMixedIntervalsNarrowedByWindow(boolean narrowingWindowFirst) throws IOException {
+        // On the star-tree's intervals, the 10ths resolve on day, February and the first quarter on month
+        Window mayTenth = new Window("1970-05-10", "1970-05-11");
+        Window february = new Window("1970-02-01", "1970-03-01");
+        Window januaryTenth = new Window("1970-01-10", "1970-01-11");
+        Window firstQuarter = new Window("1970-01-01", "1970-04-01");
+        Query anyWindow = new BooleanQuery.Builder().add(mayTenth.query(), BooleanClause.Occur.SHOULD)
+            .add(february.query(), BooleanClause.Occur.SHOULD)
+            .add(januaryTenth.query(), BooleanClause.Occur.SHOULD)
+            .build();
+        QueryBuilder anyWindowBuilder = new BoolQueryBuilder().should(mayTenth.queryBuilder())
+            .should(february.queryBuilder())
+            .should(januaryTenth.queryBuilder());
+        Query query = new BooleanQuery.Builder().add(anyWindow, BooleanClause.Occur.FILTER)
+            .add(firstQuarter.query(), BooleanClause.Occur.FILTER)
+            .build();
+        QueryBuilder queryBuilder = narrowingWindowFirst
+            ? new BoolQueryBuilder().filter(firstQuarter.queryBuilder()).filter(anyWindowBuilder)
+            : new BoolQueryBuilder().filter(anyWindowBuilder).filter(firstQuarter.queryBuilder());
+
+        try (
+            StarTreeSegment segment = indexStarTreeSegment(
+                MONTH_AND_DAY,
+                "1970-01-05T10:00:00Z",
+                "1970-01-10T03:00:00Z",
+                "1970-01-10T20:00:00Z",
+                "1970-01-11T00:00:00Z",
+                "1970-02-01T00:00:00Z",
+                "1970-02-14T12:00:00Z",
+                "1970-03-01T00:00:00Z",
+                "1970-05-10T08:00:00Z"
+            )
+        ) {
+            assertStarTreeMatchesDefault(
+                segment,
+                query,
+                queryBuilder,
+                histogram(DateHistogramInterval.MONTH),
+                Map.of("1970-01-01T00:00:00.000Z", 2L, "1970-02-01T00:00:00.000Z", 2L)
+            );
+            assertStarTreeMatchesDefault(
+                segment,
+                query,
+                queryBuilder,
+                histogram(DateHistogramInterval.DAY),
+                Map.of("1970-01-10T00:00:00.000Z", 2L, "1970-02-01T00:00:00.000Z", 1L, "1970-02-14T00:00:00.000Z", 1L)
+            );
+        }
+    }
+
+    /**
+     * Asserts that the default aggregation's non-empty buckets have the expected doc counts, by key, that a search serves the
+     * request from the star-tree, and that the star-tree gets the same non-empty buckets, with the same sub-aggregations. Empty
+     * buckets are not compared: the default aggregation can add empty buckets from the bounds of a range query on the
+     * histogram's field, or of hard bounds.
+     * <p>
+     * Whether the search serves the request from the star-tree is decided by {@link StarTreeQueryContext#consolidateAllFilters},
+     * which validates the request's query and aggregations. The star-tree context of searchAndReduceStarTree registers no
+     * aggregations, which skips that validation: it is run here, so that a star-tree that declines the request fails the test.
+     */
+    private void assertStarTreeMatchesDefault(
+        StarTreeSegment segment,
+        Query query,
+        QueryBuilder queryBuilder,
+        DateHistogramAggregationBuilder histogram,
+        Map<String, Long> expectedDocCounts
+    ) throws IOException {
+        InternalDateHistogram defaultHistogram = searchAndReduceStarTree(
+            createIndexSettings(),
+            segment.searcher(),
+            query,
+            queryBuilder,
+            histogram,
+            null,
+            null,
+            null,
+            DEFAULT_MAX_BUCKETS,
+            false,
+            null,
+            false,
+            TIMESTAMP_FIELD_TYPE,
+            NUMBER_FIELD_TYPE
+        );
+        assertEquals(expectedDocCounts, docCounts(nonEmpty(defaultHistogram)));
+        assertTrue("the star-tree must serve " + queryBuilder, searchUsesStarTree(segment, query, queryBuilder, histogram));
+
+        InternalDateHistogram starTreeHistogram = searchAndReduceStarTree(
+            createIndexSettings(),
+            segment.searcher(),
+            query,
+            queryBuilder,
+            histogram,
+            segment.starTree(),
+            segment.dimensions(),
+            null,
+            DEFAULT_MAX_BUCKETS,
+            false,
+            null,
+            false,
+            TIMESTAMP_FIELD_TYPE,
+            NUMBER_FIELD_TYPE
+        );
+        assertEquals(describe(nonEmpty(defaultHistogram)), describe(nonEmpty(starTreeHistogram)));
+        assertEquals(nonEmpty(defaultHistogram), nonEmpty(starTreeHistogram));
+    }
+
+    /**
+     * A time window, from a UTC date to another, excluded
+     */
+    private record Window(String from, String to) {
+        Query query() {
+            return new IndexOrDocValuesQuery(
+                LongPoint.newRangeQuery(TIMESTAMP_FIELD, epochMillis(from), epochMillis(to) - 1),
+                SortedNumericDocValuesField.newSlowRangeQuery(TIMESTAMP_FIELD, epochMillis(from), epochMillis(to) - 1)
+            );
+        }
+
+        RangeQueryBuilder queryBuilder() {
+            return new RangeQueryBuilder(TIMESTAMP_FIELD).gte(epochMillis(from)).lt(epochMillis(to)).format("epoch_millis");
+        }
+    }
+
+    private static Map<String, Long> docCounts(List<InternalDateHistogram.Bucket> buckets) {
+        Map<String, Long> docCounts = new LinkedHashMap<>();
+        buckets.forEach(bucket -> docCounts.put(bucket.getKeyAsString(), bucket.getDocCount()));
+        return docCounts;
+    }
+
+    private static long epochMillis(String date) {
+        return LocalDate.parse(date).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+    }
 }
