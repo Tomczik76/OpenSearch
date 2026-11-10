@@ -1716,4 +1716,49 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
             Arrays.stream(fields).map(field -> new MultiTermsValuesSourceConfig.Builder().setFieldName(field).build()).toList()
         ).subAggregation(max("max").field(STATUS));
     }
+
+    /**
+     * The star-tree has no entry for the documents without a value, so it must not answer a terms aggregation with
+     * {@code missing}, on a keyword or a numeric dimension.
+     */
+    public void testTermsWithMissingAreNotResolvedByTheStarTree() throws Exception {
+        ShardSearchRequest request = createRequestOnTermsIndex();
+        assertTrue(starTreeResolves(request, aggregationSource(terms("terms").field("clientip").subAggregation(sum("sum").field(SIZE)))));
+        assertFalse(
+            starTreeResolves(
+                request,
+                aggregationSource(terms("terms").field("clientip").missing("N/A").subAggregation(sum("sum").field(SIZE)))
+            )
+        );
+        assertTrue(starTreeResolves(request, aggregationSource(terms("terms").field(STATUS).subAggregation(sum("sum").field(SIZE)))));
+        assertFalse(
+            starTreeResolves(request, aggregationSource(terms("terms").field(STATUS).missing(0).subAggregation(sum("sum").field(SIZE))))
+        );
+    }
+
+    /** Creates an index with the star-tree of {@link NumericTermsAggregatorTests} and a request on its shard. */
+    private ShardSearchRequest createRequestOnTermsIndex() throws IOException {
+        CreateIndexRequestBuilder builder = client().admin()
+            .indices()
+            .prepareCreate("test")
+            .setSettings(starStreeEnabledIndexSettings)
+            .setMapping(NumericTermsAggregatorTests.getExpandedMapping(1, false));
+        createIndex("test", builder);
+        IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test")).getShard(0);
+        return new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            indexShard.shardId(),
+            1,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            null
+        );
+    }
+
+    private static SearchSourceBuilder aggregationSource(AbstractAggregationBuilder<?> aggregation) {
+        return new SearchSourceBuilder().size(0).query(new MatchAllQueryBuilder()).aggregation(aggregation);
+    }
 }

@@ -154,6 +154,10 @@ public class StarTreeQueryContext {
         CompositeDataCubeFieldType compositeIndexFieldInfo,
         TermsAggregatorFactory termsAggregatorFactory
     ) {
+        // The star-tree has no data for a missing value or a script
+        if (termsAggregatorFactory.readsIndexedFieldValues() == false) {
+            return false;
+        }
         // Validate request field is part of dimensions. The date dimension is stored only as its calendar-interval
         // sub-dimensions, which cannot give a term per timestamp
         return compositeIndexFieldInfo.getDimensions()
