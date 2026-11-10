@@ -18,6 +18,7 @@ import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentReader;
@@ -43,6 +44,7 @@ import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.NumberFieldMapper;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
+import org.opensearch.search.aggregations.Aggregator;
 import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.aggregations.bucket.terms.InternalMultiTerms;
 import org.opensearch.search.aggregations.bucket.terms.MultiTermsAggregationBuilder;
@@ -269,5 +271,48 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
             b.startObject(METRIC_FIELD).field("type", "double").endObject();
             b.endObject();
         });
+    }
+
+    /**
+     * multi_terms with {@code collect_mode: breadth_first} and a sub-aggregation is answered by the star-tree: the
+     * star-tree pre-computes the sub-aggregations with their buckets, so they are not deferred.
+     */
+    public void testBreadthFirstWithSubAggregation() throws IOException {
+        try (Directory directory = newDirectory()) {
+            IndexWriterConfig conf = new IndexWriterConfig();
+            conf.setCodec(getCodec());
+            try (IndexWriter iw = new IndexWriter(directory, conf)) {
+                iw.addDocument(doc("a", 1, 10.0f, 100.0));
+                iw.addDocument(doc("a", 2, 20.0f, 200.0));
+                iw.addDocument(doc("b", 1, 10.0f, 300.0));
+                iw.addDocument(doc("b", 1, 10.0f, 400.0));
+            }
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                assertEquals(1, reader.leaves().size());
+                testCase(
+                    newSearcher(wrapInMockESDirectoryReader(reader), false, false),
+                    new MatchAllDocsQuery(),
+                    null,
+                    new MultiTermsAggregationBuilder("_name").terms(getSourceConfig(KEYWORD_FIELD, INT_FIELD))
+                        .collectMode(Aggregator.SubAggCollectionMode.BREADTH_FIRST)
+                        .subAggregation(max("max_metric").field(METRIC_FIELD)),
+                    getStarTree(reader),
+                    getSupportedDimensions()
+                );
+            }
+        }
+    }
+
+    private static CompositeIndexFieldInfo getStarTree(DirectoryReader reader) {
+        SegmentReader segmentReader = Lucene.segmentReader(reader.leaves().get(0).reader());
+        return ((CompositeIndexReader) segmentReader.getDocValuesReader()).getCompositeIndexFields().get(0);
+    }
+
+    private static LinkedHashMap<Dimension, MappedFieldType> getSupportedDimensions() {
+        LinkedHashMap<Dimension, MappedFieldType> supportedDimensions = new LinkedHashMap<>();
+        supportedDimensions.put(new OrdinalDimension(KEYWORD_FIELD), KEYWORD_FIELD_TYPE);
+        supportedDimensions.put(new NumericDimension(INT_FIELD), INT_FIELD_TYPE);
+        supportedDimensions.put(new NumericDimension(FLOAT_FIELD), FLOAT_FIELD_TYPE);
+        return supportedDimensions;
     }
 }
