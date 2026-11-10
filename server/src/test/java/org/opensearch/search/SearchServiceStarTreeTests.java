@@ -125,7 +125,7 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
     public static class DateScriptPlugin extends MockScriptPlugin {
         @Override
         protected Map<String, Function<Map<String, Object>, Object>> pluginScripts() {
-            return Map.of(DATE_SCRIPT, params -> 0L);
+            return Map.of(DATE_SCRIPT, params -> 0L, "_value + 1", params -> ((Number) params.get("_value")).doubleValue() + 1);
         }
     }
 
@@ -1715,5 +1715,51 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
         return multiTerms("multi_terms").terms(
             Arrays.stream(fields).map(field -> new MultiTermsValuesSourceConfig.Builder().setFieldName(field).build()).toList()
         ).subAggregation(max("max").field(STATUS));
+    }
+
+    /**
+     * The star-tree pre-aggregates the field's indexed values, so it must not answer a metric aggregation with
+     * {@code missing} or a value script, at the top level or under a terms aggregation: the regular path must answer the
+     * whole request.
+     */
+    public void testMetricsWithMissingOrScriptAreNotResolvedByTheStarTree() throws Exception {
+        ShardSearchRequest request = createRequestOnTermsIndex();
+        Script valueScript = new Script(ScriptType.INLINE, MockScriptPlugin.NAME, "_value + 1", Collections.emptyMap());
+        assertTrue(starTreeResolves(request, aggregationSource(sum("sum").field(SIZE))));
+        assertFalse(starTreeResolves(request, aggregationSource(sum("sum").field(SIZE).missing(1000))));
+        assertFalse(starTreeResolves(request, aggregationSource(sum("sum").field(SIZE).script(valueScript))));
+        assertTrue(starTreeResolves(request, aggregationSource(terms("terms").field("clientip").subAggregation(sum("sum").field(SIZE)))));
+        assertFalse(
+            starTreeResolves(
+                request,
+                aggregationSource(terms("terms").field("clientip").subAggregation(sum("sum").field(SIZE).missing(1000)))
+            )
+        );
+    }
+
+    /** Creates an index with the star-tree of {@link NumericTermsAggregatorTests} and a request on its shard. */
+    private ShardSearchRequest createRequestOnTermsIndex() throws IOException {
+        CreateIndexRequestBuilder builder = client().admin()
+            .indices()
+            .prepareCreate("test")
+            .setSettings(starStreeEnabledIndexSettings)
+            .setMapping(NumericTermsAggregatorTests.getExpandedMapping(1, false));
+        createIndex("test", builder);
+        IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test")).getShard(0);
+        return new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            indexShard.shardId(),
+            1,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            null
+        );
+    }
+
+    private static SearchSourceBuilder aggregationSource(AbstractAggregationBuilder<?> aggregation) {
+        return new SearchSourceBuilder().size(0).query(new MatchAllQueryBuilder()).aggregation(aggregation);
     }
 }
