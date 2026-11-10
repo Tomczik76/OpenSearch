@@ -18,18 +18,22 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.TermsEnum;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.opensearch.common.Numbers;
 import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
 import org.opensearch.index.codec.composite.CompositeIndexReader;
 import org.opensearch.index.codec.composite.composite104.Composite104Codec;
 import org.opensearch.index.codec.composite912.datacube.startree.StarTreeDocValuesFormatTests;
+import org.opensearch.index.compositeindex.datacube.Dimension;
 import org.opensearch.index.compositeindex.datacube.Metric;
 import org.opensearch.index.compositeindex.datacube.MetricStat;
+import org.opensearch.index.compositeindex.datacube.NumericDimension;
 import org.opensearch.index.compositeindex.datacube.OrdinalDimension;
 import org.opensearch.index.compositeindex.datacube.startree.StarTreeField;
 import org.opensearch.index.compositeindex.datacube.startree.StarTreeFieldConfiguration;
@@ -38,6 +42,7 @@ import org.opensearch.index.compositeindex.datacube.startree.node.StarTreeNode;
 import org.opensearch.index.compositeindex.datacube.startree.utils.iterator.SortedNumericStarTreeValuesIterator;
 import org.opensearch.index.compositeindex.datacube.startree.utils.iterator.SortedSetStarTreeValuesIterator;
 import org.opensearch.index.compositeindex.datacube.startree.utils.iterator.StarTreeValuesIterator;
+import org.opensearch.index.document.SortedUnsignedLongDocValuesRangeQuery;
 import org.opensearch.index.mapper.CompositeDataCubeFieldType;
 import org.opensearch.index.mapper.IpFieldMapper;
 import org.opensearch.index.mapper.KeywordFieldMapper;
@@ -48,6 +53,7 @@ import org.opensearch.index.mapper.StarTreeMapper;
 import org.opensearch.index.mapper.WildcardFieldMapper;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
@@ -529,5 +535,96 @@ public class DimensionFilterAndMapperTests extends OpenSearchTestCase {
     private static StarTreeFilter starTreeFilter(SearchContext searchContext, QueryBuilder query, CompositeDataCubeFieldType starTree)
         throws IOException {
         return StarTreeFilterProvider.SingletonFactory.getProvider(query).getFilter(searchContext, query, starTree);
+    }
+
+    /**
+     * An inclusive bound of a half_float range that is not a half float is rounded inward to one, as on the regular path:
+     * {@code gte 1.0001} starts above 1 and {@code lte 1.0009} ends at 1, rather than at the nearest half float, and
+     * {@code gte -1.0009 lte -1.0001}, between two half floats, matches nothing. An exclusive bound already was.
+     */
+    public void testInclusiveHalfFloatRangeBoundsAreRoundedInwardLikeTheRegularPath() throws IOException {
+        QueryShardContext queryShardContext = mock(QueryShardContext.class);
+        NumberFieldMapper.NumberFieldType fieldType = docValuesOnlyField(NumberFieldMapper.NumberType.HALF_FLOAT);
+        SearchContext searchContext = searchContext(fieldType);
+        CompositeDataCubeFieldType starTree = starTree(starTreeField(new NumericDimension(fieldType.name())));
+        List<Query> regularPath = new ArrayList<>();
+        List<Query> starTreePath = new ArrayList<>();
+        for (RangeQueryBuilder rangeQuery : List.of(
+            new RangeQueryBuilder(fieldType.name()).gte(1.0001).lte(2),
+            new RangeQueryBuilder(fieldType.name()).gte(0.5).lte(1.0009),
+            new RangeQueryBuilder(fieldType.name()).gte(-1.0009).lte(-1.0001),
+            new RangeQueryBuilder(fieldType.name()).gt(1.0001).lt(1.0009)
+        )) {
+            Query regular = fieldType.rangeQuery(
+                rangeQuery.from(),
+                rangeQuery.to(),
+                rangeQuery.includeLower(),
+                rangeQuery.includeUpper(),
+                queryShardContext
+            );
+            regularPath.add(regular);
+            starTreePath.add(starTreeRangeQuery(fieldType, starTreeFilter(searchContext, rangeQuery, starTree), regular));
+        }
+        assertEquals(regularPath, starTreePath);
+    }
+
+    private static StarTreeField starTreeField(Dimension... dimensions) {
+        return new StarTreeField(
+            "star_tree",
+            List.of(dimensions),
+            List.of(new Metric("field", List.of(MetricStat.MAX))),
+            new StarTreeFieldConfiguration(1, Collections.emptySet(), StarTreeFieldConfiguration.StarTreeBuildMode.ON_HEAP)
+        );
+    }
+
+    private static CompositeDataCubeFieldType starTree(StarTreeField starTreeField) {
+        return new StarTreeMapper.StarTreeFieldType("star_tree", starTreeField);
+    }
+
+    /** A search context whose mapping has the given fields. */
+    private static SearchContext searchContext(MappedFieldType... fieldTypes) {
+        MapperService mapperService = mock(MapperService.class);
+        SearchContext searchContext = mock(SearchContext.class);
+        when(searchContext.mapperService()).thenReturn(mapperService);
+        for (MappedFieldType fieldType : fieldTypes) {
+            when(mapperService.fieldType(fieldType.name())).thenReturn(fieldType);
+        }
+        return searchContext;
+    }
+
+    /** A numeric field with doc values only, so that the regular path's range query is a plain range over its inclusive bounds. */
+    private static NumberFieldMapper.NumberFieldType docValuesOnlyField(NumberFieldMapper.NumberType type) {
+        return new NumberFieldMapper.NumberFieldType(type.typeName(), type, false, false, true, false, true, null, Collections.emptyMap());
+    }
+
+    /**
+     * The doc values range query over the values the star-tree range filter of {@code fieldType} in {@code filter} matches, to
+     * compare with the regular path's query. A query the star-tree declines runs on the regular path, as {@code regular}.
+     */
+    private static Query starTreeRangeQuery(NumberFieldMapper.NumberFieldType fieldType, StarTreeFilter filter, Query regular) {
+        if (filter == null) {
+            return regular;
+        }
+        RangeMatchDimFilter range = (RangeMatchDimFilter) filter.getFiltersForDimension(fieldType.name()).getFirst();
+        if (fieldType.numberType() != NumberFieldMapper.NumberType.UNSIGNED_LONG) {
+            return docValuesRangeQuery(fieldType.name(), range);
+        }
+        assertTrue(range.isIncludeLow() && range.isIncludeHigh());
+        return SortedUnsignedLongDocValuesRangeQuery.newSlowRangeQuery(
+            fieldType.name(),
+            Numbers.toUnsignedBigInteger((Long) range.getLow()),
+            Numbers.toUnsignedBigInteger((Long) range.getHigh())
+        );
+    }
+
+    /** The doc values range query over the values a star-tree range filter matches, to compare with the regular path's query. */
+    private static Query docValuesRangeQuery(String field, RangeMatchDimFilter range) {
+        long low = ((Number) range.getLow()).longValue();
+        long high = ((Number) range.getHigh()).longValue();
+        return SortedNumericDocValuesField.newSlowRangeQuery(
+            field,
+            range.isIncludeLow() ? low : low + 1,
+            range.isIncludeHigh() ? high : high - 1
+        );
     }
 }
