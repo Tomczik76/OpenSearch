@@ -125,7 +125,7 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
     public static class DateScriptPlugin extends MockScriptPlugin {
         @Override
         protected Map<String, Function<Map<String, Object>, Object>> pluginScripts() {
-            return Map.of(DATE_SCRIPT, params -> 0L);
+            return Map.of(DATE_SCRIPT, params -> 0L, "_value + 1", params -> ((Number) params.get("_value")).doubleValue() + 1);
         }
     }
 
@@ -1760,5 +1760,25 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
 
     private static SearchSourceBuilder aggregationSource(AbstractAggregationBuilder<?> aggregation) {
         return new SearchSourceBuilder().size(0).query(new MatchAllQueryBuilder()).aggregation(aggregation);
+    }
+
+    /**
+     * The star-tree pre-aggregates the field's indexed values, so it must not answer a metric aggregation with
+     * {@code missing} or a value script, at the top level or under a terms aggregation: the regular path must answer the
+     * whole request.
+     */
+    public void testMetricsWithMissingOrScriptAreNotResolvedByTheStarTree() throws Exception {
+        ShardSearchRequest request = createRequestOnTermsIndex();
+        Script valueScript = new Script(ScriptType.INLINE, MockScriptPlugin.NAME, "_value + 1", Collections.emptyMap());
+        assertTrue(starTreeResolves(request, aggregationSource(sum("sum").field(SIZE))));
+        assertFalse(starTreeResolves(request, aggregationSource(sum("sum").field(SIZE).missing(1000))));
+        assertFalse(starTreeResolves(request, aggregationSource(sum("sum").field(SIZE).script(valueScript))));
+        assertTrue(starTreeResolves(request, aggregationSource(terms("terms").field("clientip").subAggregation(sum("sum").field(SIZE)))));
+        assertFalse(
+            starTreeResolves(
+                request,
+                aggregationSource(terms("terms").field("clientip").subAggregation(sum("sum").field(SIZE).missing(1000)))
+            )
+        );
     }
 }
