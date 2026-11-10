@@ -28,6 +28,7 @@ import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
 import org.opensearch.index.codec.composite.CompositeIndexReader;
 import org.opensearch.index.codec.composite.composite104.Composite104Codec;
 import org.opensearch.index.codec.composite912.datacube.startree.StarTreeDocValuesFormatTests;
+import org.opensearch.index.compositeindex.datacube.Dimension;
 import org.opensearch.index.compositeindex.datacube.Metric;
 import org.opensearch.index.compositeindex.datacube.MetricStat;
 import org.opensearch.index.compositeindex.datacube.OrdinalDimension;
@@ -78,6 +79,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -529,5 +531,57 @@ public class DimensionFilterAndMapperTests extends OpenSearchTestCase {
     private static StarTreeFilter starTreeFilter(SearchContext searchContext, QueryBuilder query, CompositeDataCubeFieldType starTree)
         throws IOException {
         return StarTreeFilterProvider.SingletonFactory.getProvider(query).getFilter(searchContext, query, starTree);
+    }
+
+    /**
+     * A term on an IP dimension can be a CIDR block, which the regular path matches as a prefix of addresses. The star-tree
+     * declines a term or terms query holding a block, also when other terms are plain addresses, rather than parse the block
+     * as one address and fail the request or match only that address. A query of plain addresses is still answered.
+     */
+    public void testIpCidrTermIsDeclined() throws IOException {
+        IpFieldMapper.IpFieldType fieldType = new IpFieldMapper.IpFieldType("ip");
+        // An IPv6 block: were it parsed as an address, an IPv4 block would be looked up as a host name
+        String block = "2001:db8::/32";
+        String address = "2001:db8::1";
+        assertNotNull(fieldType.termQuery(block, null));
+        SearchContext searchContext = searchContext(fieldType);
+        CompositeDataCubeFieldType starTree = starTree(starTreeField(new OrdinalDimension("ip")));
+
+        for (QueryBuilder query : List.of(
+            new TermQueryBuilder("ip", block),
+            new TermsQueryBuilder("ip", block),
+            new TermsQueryBuilder("ip", address, block)
+        )) {
+            assertNull(query.toString(), starTreeFilter(searchContext, query, starTree));
+        }
+        for (QueryBuilder query : List.of(new TermQueryBuilder("ip", address), new TermsQueryBuilder("ip", address))) {
+            StarTreeFilter filter = starTreeFilter(searchContext, query, starTree);
+            assertNotNull(query.toString(), filter);
+            assertEquals(Set.of("ip"), filter.getDimensions());
+        }
+    }
+
+    private static StarTreeField starTreeField(Dimension... dimensions) {
+        return new StarTreeField(
+            "star_tree",
+            List.of(dimensions),
+            List.of(new Metric("field", List.of(MetricStat.MAX))),
+            new StarTreeFieldConfiguration(1, Collections.emptySet(), StarTreeFieldConfiguration.StarTreeBuildMode.ON_HEAP)
+        );
+    }
+
+    private static CompositeDataCubeFieldType starTree(StarTreeField starTreeField) {
+        return new StarTreeMapper.StarTreeFieldType("star_tree", starTreeField);
+    }
+
+    /** A search context whose mapping has the given fields. */
+    private static SearchContext searchContext(MappedFieldType... fieldTypes) {
+        MapperService mapperService = mock(MapperService.class);
+        SearchContext searchContext = mock(SearchContext.class);
+        when(searchContext.mapperService()).thenReturn(mapperService);
+        for (MappedFieldType fieldType : fieldTypes) {
+            when(mapperService.fieldType(fieldType.name())).thenReturn(fieldType);
+        }
+        return searchContext;
     }
 }
