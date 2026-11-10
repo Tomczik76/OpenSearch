@@ -24,12 +24,15 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.util.io.IOUtils;
+import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
 import org.opensearch.index.codec.composite.CompositeIndexReader;
 import org.opensearch.index.codec.composite.composite104.Composite104Codec;
 import org.opensearch.index.codec.composite912.datacube.startree.StarTreeDocValuesFormatTests;
+import org.opensearch.index.compositeindex.datacube.Dimension;
 import org.opensearch.index.compositeindex.datacube.Metric;
 import org.opensearch.index.compositeindex.datacube.MetricStat;
+import org.opensearch.index.compositeindex.datacube.NumericDimension;
 import org.opensearch.index.compositeindex.datacube.OrdinalDimension;
 import org.opensearch.index.compositeindex.datacube.startree.StarTreeField;
 import org.opensearch.index.compositeindex.datacube.startree.StarTreeFieldConfiguration;
@@ -71,6 +74,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -78,6 +82,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+
+import org.roaringbitmap.RoaringBitmap;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -529,5 +537,84 @@ public class DimensionFilterAndMapperTests extends OpenSearchTestCase {
     private static StarTreeFilter starTreeFilter(SearchContext searchContext, QueryBuilder query, CompositeDataCubeFieldType starTree)
         throws IOException {
         return StarTreeFilterProvider.SingletonFactory.getProvider(query).getFilter(searchContext, query, starTree);
+    }
+
+    /**
+     * A terms query whose {@code value_type} is {@code bitmap} holds one serialized bitmap of the values to match, not the
+     * values. The star-tree does not parse the bitmap as a number and fail the request: it declines the query, which the
+     * regular path answers, or matches the values of the bitmap.
+     */
+    public void testBitmapTermsQueryDoesNotFail() throws IOException {
+        RoaringBitmap bitmap = RoaringBitmap.bitmapOf(5, 7);
+        byte[] serialized = new byte[bitmap.serializedSizeInBytes()];
+        bitmap.serialize(ByteBuffer.wrap(serialized));
+        BytesArray bitmapArray = new BytesArray(serialized);
+        NumberFieldMapper.NumberFieldType fieldType = new NumberFieldMapper.NumberFieldType(
+            "integer",
+            NumberFieldMapper.NumberType.INTEGER
+        );
+        assertNotNull(fieldType.bitmapQuery(bitmapArray));
+        SearchContext searchContext = searchContext(fieldType);
+        StarTreeField starTreeField = starTreeField(new NumericDimension(fieldType.name()));
+
+        TermsQueryBuilder query = new TermsQueryBuilder(fieldType.name(), List.of(bitmapArray)).valueType(
+            TermsQueryBuilder.ValueType.BITMAP
+        );
+        assertEquals(Set.of(5L, 7L), matchedValues(query, Set.of(5L, 7L), searchContext, starTreeField));
+    }
+
+    /**
+     * The values from 4 to 8 that the star-tree matches for {@code query} on the one numeric dimension of {@code starTreeField}.
+     * A query the provider declines runs on the regular path, which matches {@code regularPath}.
+     */
+    private static Set<Long> matchedValues(
+        QueryBuilder query,
+        Set<Long> regularPath,
+        SearchContext searchContext,
+        StarTreeField starTreeField
+    ) throws IOException {
+        StarTreeFilter filter = starTreeFilter(searchContext, query, starTree(starTreeField));
+        if (filter == null) {
+            return regularPath;
+        }
+        List<DimensionFilter> filters = filter.getFiltersForDimension(starTreeField.getDimensionsOrder().getFirst().getField());
+        // A dimension without filters would not be filtered at all
+        assertFalse(query.toString(), filters == null || filters.isEmpty());
+        StarTreeValues segment = mock(StarTreeValues.class);
+        when(segment.getStarTreeField()).thenReturn(starTreeField);
+        Set<Long> matched = new TreeSet<>();
+        for (DimensionFilter dimensionFilter : filters) {
+            DimensionFilter forSegment = dimensionFilter.forSegment(segment, searchContext);
+            for (long value = 4; value <= 8; value++) {
+                if (forSegment.matchDimValue(value, segment)) {
+                    matched.add(value);
+                }
+            }
+        }
+        return matched;
+    }
+
+    private static StarTreeField starTreeField(Dimension... dimensions) {
+        return new StarTreeField(
+            "star_tree",
+            List.of(dimensions),
+            List.of(new Metric("field", List.of(MetricStat.MAX))),
+            new StarTreeFieldConfiguration(1, Collections.emptySet(), StarTreeFieldConfiguration.StarTreeBuildMode.ON_HEAP)
+        );
+    }
+
+    private static CompositeDataCubeFieldType starTree(StarTreeField starTreeField) {
+        return new StarTreeMapper.StarTreeFieldType("star_tree", starTreeField);
+    }
+
+    /** A search context whose mapping has the given fields. */
+    private static SearchContext searchContext(MappedFieldType... fieldTypes) {
+        MapperService mapperService = mock(MapperService.class);
+        SearchContext searchContext = mock(SearchContext.class);
+        when(searchContext.mapperService()).thenReturn(mapperService);
+        for (MappedFieldType fieldType : fieldTypes) {
+            when(mapperService.fieldType(fieldType.name())).thenReturn(fieldType);
+        }
+        return searchContext;
     }
 }
