@@ -33,6 +33,7 @@ import org.opensearch.index.mapper.NumberFieldMapper;
 import org.opensearch.index.mapper.StarTreeMapper;
 import org.opensearch.index.mapper.WildcardFieldMapper;
 import org.opensearch.index.query.BoolQueryBuilder;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
@@ -1367,6 +1368,23 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
         )) {
             StarTreeFilterProvider provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
             assertNull(boolQuery.toString(), provider.getFilter(searchContext, boolQuery, compositeFieldType));
+        }
+    }
+
+    /**
+     * A case-insensitive term matches every casing of its value on the regular path, but a star-tree term filter matches the
+     * value as given, so the provider declines the query, alone or in a bool query, and the regular path counts {@code GET} for
+     * {@code get}.
+     */
+    public void testCaseInsensitiveTermReturnsNull() throws IOException {
+        TermQueryBuilder caseInsensitive = new TermQueryBuilder(METHOD, "get").caseInsensitive(true);
+        for (QueryBuilder query : List.of(
+            caseInsensitive,
+            new BoolQueryBuilder().filter(caseInsensitive),
+            new BoolQueryBuilder().filter(new TermQueryBuilder(STATUS, 200)).filter(caseInsensitive)
+        )) {
+            StarTreeFilterProvider provider = StarTreeFilterProvider.SingletonFactory.getProvider(query);
+            assertNull(query.toString(), provider.getFilter(searchContext, query, compositeFieldType));
         }
     }
 }
