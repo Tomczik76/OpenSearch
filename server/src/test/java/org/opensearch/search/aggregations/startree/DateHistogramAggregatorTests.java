@@ -59,6 +59,7 @@ import org.opensearch.search.aggregations.bucket.histogram.DateHistogramAggregat
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramAggregatorTestCase;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.InternalDateHistogram;
+import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
 import org.opensearch.search.aggregations.bucket.terms.InternalTerms;
 import org.opensearch.search.aggregations.bucket.terms.MultiTermsAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
@@ -70,6 +71,8 @@ import org.opensearch.search.startree.StarTreeQueryContext;
 import java.io.Closeable;
 import java.io.IOException;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -752,4 +755,108 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         aggregation.getBuckets().forEach(bucket -> docCounts.put(bucket.getKeyAsString(), bucket.getDocCount()));
         return docCounts;
     }
+
+    /**
+     * A date_histogram with hard bounds gets, from the star-tree, only the buckets within the bounds, as the default
+     * aggregation does: the bucket keyed on the lower bound is kept, the one keyed on the upper bound is not. On an interval of
+     * the star-tree, day, and on a coarser one, quarter, whose buckets the star-tree computes by rounding its months: the
+     * second and third quarters are kept, the first and fourth are not.
+     */
+    public void testDateHistogramWithHardBounds() throws IOException {
+        try (
+            StarTreeSegment segment = indexStarTreeSegment(
+                MONTH_AND_DAY,
+                "1970-01-07T12:00:00Z",
+                "1970-01-08T00:00:00Z",
+                "1970-01-10T12:00:00Z",
+                "1970-01-15T12:00:00Z",
+                "1970-01-16T00:00:00Z",
+                "1970-01-20T12:00:00Z",
+                "1970-03-31T12:00:00Z",
+                "1970-04-01T00:00:00Z",
+                "1970-09-30T12:00:00Z",
+                "1970-10-01T00:00:00Z"
+            )
+        ) {
+            DateHistogramAggregationBuilder days = histogram(DateHistogramInterval.DAY).hardBounds(
+                new LongBounds(epochMillis("1970-01-08"), epochMillis("1970-01-16"))
+            );
+            assertTrue(searchUsesStarTree(segment, new MatchAllDocsQuery(), null, days));
+            assertStarTreeMatchesDefault(
+                segment,
+                new MatchAllDocsQuery(),
+                null,
+                days,
+                Map.of("1970-01-08T00:00:00.000Z", 1L, "1970-01-10T00:00:00.000Z", 1L, "1970-01-15T00:00:00.000Z", 1L)
+            );
+            DateHistogramAggregationBuilder quarters = histogram(DateHistogramInterval.QUARTER).hardBounds(
+                new LongBounds(epochMillis("1970-04-01"), epochMillis("1970-10-01"))
+            );
+            assertTrue(searchUsesStarTree(segment, new MatchAllDocsQuery(), null, quarters));
+            assertStarTreeMatchesDefault(
+                segment,
+                new MatchAllDocsQuery(),
+                null,
+                quarters,
+                Map.of("1970-04-01T00:00:00.000Z", 1L, "1970-07-01T00:00:00.000Z", 1L)
+            );
+        }
+    }
+
+    private void assertStarTreeMatchesDefault(
+        StarTreeSegment segment,
+        Query query,
+        QueryBuilder queryBuilder,
+        DateHistogramAggregationBuilder histogram,
+        Map<String, Long> expectedDocCounts
+    ) throws IOException {
+        InternalDateHistogram defaultHistogram = searchAndReduceStarTree(
+            createIndexSettings(),
+            segment.searcher(),
+            query,
+            queryBuilder,
+            histogram,
+            null,
+            null,
+            null,
+            DEFAULT_MAX_BUCKETS,
+            false,
+            null,
+            false,
+            TIMESTAMP_FIELD_TYPE,
+            NUMBER_FIELD_TYPE
+        );
+        assertEquals(expectedDocCounts, docCounts(nonEmpty(defaultHistogram)));
+        assertTrue("the star-tree must serve " + queryBuilder, searchUsesStarTree(segment, query, queryBuilder, histogram));
+
+        InternalDateHistogram starTreeHistogram = searchAndReduceStarTree(
+            createIndexSettings(),
+            segment.searcher(),
+            query,
+            queryBuilder,
+            histogram,
+            segment.starTree(),
+            segment.dimensions(),
+            null,
+            DEFAULT_MAX_BUCKETS,
+            false,
+            null,
+            false,
+            TIMESTAMP_FIELD_TYPE,
+            NUMBER_FIELD_TYPE
+        );
+        assertEquals(describe(nonEmpty(defaultHistogram)), describe(nonEmpty(starTreeHistogram)));
+        assertEquals(nonEmpty(defaultHistogram), nonEmpty(starTreeHistogram));
+    }
+
+    private static Map<String, Long> docCounts(List<InternalDateHistogram.Bucket> buckets) {
+        Map<String, Long> docCounts = new LinkedHashMap<>();
+        buckets.forEach(bucket -> docCounts.put(bucket.getKeyAsString(), bucket.getDocCount()));
+        return docCounts;
+    }
+
+    private static long epochMillis(String date) {
+        return LocalDate.parse(date).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+    }
+
 }
